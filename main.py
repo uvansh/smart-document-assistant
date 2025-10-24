@@ -15,7 +15,6 @@ os.environ["OPENAI_BASE_URL"] = "https://api.groq.com/openai/v1"
 # ===== STEP 1: LOAD DOCUMENT =====
 print("\n🔄 Step 1: Loading document...")
 
-# # TODO 1: Load the text file
 # loader = TextLoader("travel_info.txt") # Load a local text file about Thailand which serves as our knowledge base for Q&A.
 # documents = loader.load() # Load the document into a list of Document objects each containing page_content and metadata.
 
@@ -45,8 +44,8 @@ print(f"📄 Document preview: {documents[0].page_content[:100]}...")
 print("\n🔄 Step 2: Splitting document into chunks...")
 
 text_splitter = RecursiveCharacterTextSplitter(
-    chunk_size=1000,      # TODO: Try different sizes (200, 500, 1000) chunk_size affects how much text is processed at once.
-    chunk_overlap=200,     # TODO: Try different overlaps (0, 50, 100) chunk_overlap helps retain context between chunks.
+    chunk_size=1000,      # chunk_size affects how much text is processed at once.
+    chunk_overlap=200,     # chunk_overlap helps retain context between chunks.
     separators=["\n\n","\n",". ",", "," ",""] # Define separators to split text effectively.
 ) # Split documents into smaller chunks for better retrieval performance.
 
@@ -58,7 +57,7 @@ print(f"📝 First chunk preview: {chunks[0].page_content[:150]}...")
 # ===== STEP 3: CREATE EMBEDDINGS & VECTOR STORE =====
 print("\n🔄 Step 3: Creating embeddings and vector store...")
 
-# TODO 3: Create embeddings. Embeddings are numerical representations of text that capture semantic meaning.
+# Embeddings are numerical representations of text that capture semantic meaning.
 # Note: This uses HuggingFace embeddings via langchain-huggingface package.
 
 try:
@@ -89,7 +88,6 @@ except Exception as e:
 # ===== STEP 4: CREATE LLM =====
 print("\n🔄 Step 4: Setting up LLM...")
 
-# TODO 5: Create LLM instance
 # Using Groq through OpenAI-compatible interface
 llm = ChatGroq(
     model="llama-3.3-70b-versatile",
@@ -103,22 +101,22 @@ print("✅ LLM ready!")
 print("\n🔄 Step 5: Creating Q&A chain...")
 
 from langchain_classic.chains import create_retrieval_chain
+from langchain_classic.chains.history_aware_retriever import create_history_aware_retriever
 from langchain_classic.chains.combine_documents import create_stuff_documents_chain
-from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.prompts import MessagesPlaceholder, ChatPromptTemplate
+
+# Chat history for the conversation between user and assistant.
+chat_history = []
 
 # Create a prompt template
-prompt = ChatPromptTemplate.from_template("""
-Answer the question based only on the following:
-
-context: {context}
-
-Question: {input}
-
-Answer:
-""")
-
-# Create document chain
-document_chain = create_stuff_documents_chain(llm, prompt) # create_stuff_documents_chain is a helper function which creates a chain that stuffs documents into the prompt template and uses the LLM to generate an answer.
+contextualize_q_prompt = ChatPromptTemplate.from_messages([
+    ("system", """Given a chat history and the latest user question 
+    which might reference context in the chat history, formulate a standalone question 
+    which can be understood without the chat history. 
+    Do NOT answer the question, just reformulate it if needed and otherwise return it as is."""),
+    MessagesPlaceholder("chat_history"),
+    ("human", "{input}"),
+])
 
 # Create retriever
 retriever = vectorstore.as_retriever(
@@ -130,36 +128,38 @@ retriever = vectorstore.as_retriever(
         }
 ) # Retrieve top 3 similar chunks for context and use them to answer the question.
 
+# Create history-aware retriever
+history_aware_retriever = create_history_aware_retriever(
+    llm, 
+    retriever, 
+    contextualize_q_prompt
+)
+
+# Create QA prompt with history
+qa_prompt = ChatPromptTemplate.from_messages([
+    ("system", """You are a helpful travel assistant. 
+    Answer questions based on the provided context. 
+    If you don't know, say you don't know.
+    Answers should be concise and informative.
+    To the point answers are preferred.
+    
+    Context: {context}"""),
+    MessagesPlaceholder("chat_history"),
+    ("human", "{input}"),
+])
+
 # To tackel user's vague questions, like "tell me about it", we can use Query Rewriting
 from langchain_core.prompts import ChatPromptTemplate
-
-query_rewriter = ChatPromptTemplate.from_template("""
-You are a query optimization assistant.
-Given a user question, rewrite it to be more specific and serchable.
-If it references previous context, make it standalone.
-If the question is already clear, return it as is.
-Also if user did not ask a question, generate a relevant question about Thailand.
-
-Original question: {question}
-Chat history: {chat_history}                                                
-
-Rewritten question:""")
-
-# Simple in-memory cache for queries.
+from langchain_core.messages import HumanMessage, AIMessage
 
 # Create retrieval chain
-qa_chain = create_retrieval_chain(retriever, document_chain) # Create a retrieval chain that uses the retriever and document chain to answer questions.
+qa_chain = create_stuff_documents_chain(llm, qa_prompt) # Create a retrieval chain that uses the retriever and document chain to answer questions.
 
-# Chat history for query rewriting.
-chat_history = []
-
-# Function to get answer with query rewriting.
-def get_answer(question, chat_history):
-    rewritten = llm.invoke(
-        query_rewriter.format(question=question, chat_history=chat_history)
-        )
-    result = qa_chain.invoke({"input": rewritten.content})
-    return result
+# Create final conversational RAG chain.
+conversational_rag_chain = create_retrieval_chain(
+    history_aware_retriever,
+    qa_chain,
+)
 
 print("✅ Q&A system ready!")
 
@@ -177,6 +177,13 @@ while True:
     if question.lower() in ['exit', 'quit', 'bye']:
         print("👋 Goodbye!")
         break
+    
+    if question.lower() =='history':
+        print("\n 💬 Chat History:")
+        for i, msg in enumerate(chat_history):
+            role = "You" if isinstance(msg, HumanMessage) else "AI"
+            print(f"[{i+1}] {role}: {msg.content[:60]}...")
+        continue
     
     if not question:
         continue
@@ -202,7 +209,11 @@ while True:
                     print("⚠️  Low confidence - answer may not be accurate")
                 
                 # Get answer from LLM with query rewriting.
-                result = get_answer(question, chat_history)
+                result = conversational_rag_chain.invoke({
+                    "input": question,
+                    "chat_history": chat_history
+                    })
+                
                 # Store in cache for future use.
                 query_cache[question] = result['answer']
                 
@@ -218,8 +229,12 @@ while True:
                             print(f"  [{i}] Source:{source} Content: {preview}...")
                 
                 # Update chat history.
-                chat_history.append(f"Q: {question}\nA: {result['answer']}")
+                chat_history.append(HumanMessage(content=question))
+                chat_history.append(AIMessage(content=result['answer']))
                 
+                if len(chat_history)>10:
+                    chat_history = chat_history[-10:] # Keep last 10 messages.
+                    
         except Exception as e:
             print(f"❌ Error: {e}")
             import traceback

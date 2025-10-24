@@ -3,3 +3,5 @@
 venv
 /*.vscode
 /.env
+/chroma_db
+chroma_db
